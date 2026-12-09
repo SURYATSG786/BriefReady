@@ -559,7 +559,7 @@ const MIME = {
   '.ico': 'image/x-icon',
 };
 
-const server = http.createServer(async (req, res) => {
+export async function handleRequest(req, res) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Cache-Control', 'no-store');
@@ -634,6 +634,9 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({ error: status === 500 ? 'The request could not be processed.' : err.message }));
   }
-});
+}
 
-server.listen(PORT, () => console.log(`BriefReady API listening on http://localhost:${PORT} (${getProviderState().provider})`));
+if (!process.env.VERCEL) {
+  const server = http.createServer(handleRequest);
+  server.listen(PORT, () => console.log(`BriefReady API listening on http://localhost:${PORT} (${getProviderState().provider})`));
+}
