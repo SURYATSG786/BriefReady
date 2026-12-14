@@ -1,26 +1,77 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { SECTION_KEYS, type Analysis, type HealthInfo, type Item, type Status } from "./types";
 import { sectionTitle, t } from "./i18n";
+import { ClientReviewPage } from "./ClientReviewPage";
+import { decodeShare, encodeShare, isReviewResponse, isReviewShare, shareUrl, type ReviewResponse, type ReviewShare, type ShareRoute } from "./clientReview";
 
 const ICON: Record<Status, string> = { confirmed: "✓", unclear: "?", missing: "✕" };
 const LABEL: Record<Status, string> = { confirmed: "Confirmed", unclear: "Unclear", missing: "Missing" };
 const NEXT_STATUS: Record<Status, Status> = { confirmed: "unclear", unclear: "missing", missing: "confirmed" };
 const MAX_CHARS = 6000;
+const DRAFT_KEY = "briefready.draft.v1";
+const SPEECH_LOCALES: Record<string, string> = { en: "en-IN", hi: "hi-IN", ta: "ta-IN", te: "te-IN", ml: "ml-IN", kn: "kn-IN", bn: "bn-IN" };
 
-type Step = "paste" | "review" | "send";
+type RecognitionLike = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((event: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+};
+type BrowserWindow = Window & { SpeechRecognition?: new () => RecognitionLike; webkitSpeechRecognition?: new () => RecognitionLike };
+
+type SavedDraft = {
+  step?: Step; tab?: Tab; text?: string; level?: string; lang?: string; data?: Analysis | null; source?: string;
+  edits?: Record<string, string>; statusOverrides?: Record<string, Status>; done?: Record<string, boolean>;
+  answers?: Record<string, string>; selectedQuestions?: Record<string, boolean>; clientName?: string; tone?: Tone;
+  msg?: string; includeUnclearInExport?: boolean;
+};
+
+function restoreDraft(): SavedDraft | null {
+  try {
+    const raw = sessionStorage.getItem(DRAFT_KEY);
+    if (!raw) return null;
+    const saved = JSON.parse(raw) as SavedDraft;
+    if (typeof saved.text !== "string" || saved.text.length > MAX_CHARS) return null;
+    return saved;
+  } catch { return null; }
+}
+
+function readShareHash(): { kind: "review" | "response"; token: string } | null {
+  const match = /^#client-(review|response)=([A-Za-z0-9_-]+)$/.exec(window.location.hash);
+  return match ? { kind: match[1] as "review" | "response", token: match[2] } : null;
+}
+
+type Step = "paste" | "review" | "send" | "compiled";
 type Tab = "brief" | "gaps" | "checklist";
 type Tone = "friendly" | "formal" | "concise";
 
-function apiFailure(lang: string, status: number): string {
+function apiFailure(lang: string, status: number, detail = ""): string {
+  const reason = detail.toLowerCase();
+  if (reason.includes("high demand") || reason.includes("overload")) {
+    return t(lang, "The AI provider is busy. BriefReady retried automatically; please try again in a minute.");
+  }
+  if (reason.includes("api key") || reason.includes("permission") || reason.includes("unauthorized")) {
+    return t(lang, "The AI connection needs attention. Check the server API key and retry.");
+  }
   if (status === 429) return t(lang, "AI service quota or rate limit reached. Check service limits and retry.");
-  if (status >= 500) return t(lang, "AI service is temporarily unavailable. Please try again.");
+  if (status >= 500) return t(lang, "AI could not complete this request after automatic retries. Please try again shortly.");
+  if (detail) return t(lang, detail);
   return t(lang, "Request could not be completed. Check your input and retry.");
+}
+
+function connectionFailure(lang: string): string {
+  return t(lang, "Could not connect to BriefReady. Check that the app is running, then retry.");
 }
 
 const STEPS: [Step, string][] = [
   ["paste", "Paste"],
   ["review", "Review"],
   ["send", "Send"],
+  ["compiled", "Compiled brief"],
 ];
 
 function Badge({
@@ -54,24 +105,25 @@ function Badge({
 }
 
 export default function App() {
-  const [step, setStep] = useState<Step>("paste");
-  const [tab, setTab] = useState<Tab>("brief");
-  const [text, setText] = useState("");
-  const [level, setLevel] = useState("standard");
-  const [lang, setLang] = useState("en");
-  const [data, setData] = useState<Analysis | null>(null);
-  const [source, setSource] = useState("");
+  const [savedDraft] = useState(restoreDraft);
+  const [step, setStep] = useState<Step>(savedDraft?.data && (savedDraft.step === "review" || savedDraft.step === "send" || savedDraft.step === "compiled") ? savedDraft.step : "paste");
+  const [tab, setTab] = useState<Tab>(savedDraft?.tab || "brief");
+  const [text, setText] = useState(savedDraft?.text || "");
+  const [level, setLevel] = useState(savedDraft?.level || "standard");
+  const [lang, setLang] = useState(savedDraft?.lang || "en");
+  const [data, setData] = useState<Analysis | null>(savedDraft?.data || null);
+  const [source, setSource] = useState(savedDraft?.source || "");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [active, setActive] = useState("");
-  const [edits, setEdits] = useState<Record<string, string>>({});
-  const [statusOverrides, setStatusOverrides] = useState<Record<string, Status>>({});
-  const [done, setDone] = useState<Record<string, boolean>>({});
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [selectedQuestions, setSelectedQuestions] = useState<Record<string, boolean>>({});
-  const [clientName, setClientName] = useState("");
-  const [tone, setTone] = useState<Tone>("friendly");
-  const [msg, setMsg] = useState("");
+  const [edits, setEdits] = useState<Record<string, string>>(savedDraft?.edits || {});
+  const [statusOverrides, setStatusOverrides] = useState<Record<string, Status>>(savedDraft?.statusOverrides || {});
+  const [done, setDone] = useState<Record<string, boolean>>(savedDraft?.done || {});
+  const [answers, setAnswers] = useState<Record<string, string>>(savedDraft?.answers || {});
+  const [selectedQuestions, setSelectedQuestions] = useState<Record<string, boolean>>(savedDraft?.selectedQuestions || {});
+  const [clientName, setClientName] = useState(savedDraft?.clientName || "");
+  const [tone, setTone] = useState<Tone>(savedDraft?.tone || "friendly");
+  const [msg, setMsg] = useState(savedDraft?.msg || "");
   const [draftLoading, setDraftLoading] = useState(false);
   const [reconcileLoading, setReconcileLoading] = useState(false);
   const [reconcileNotice, setReconcileNotice] = useState("");
@@ -81,7 +133,21 @@ export default function App() {
   const [addingSection, setAddingSection] = useState<string | null>(null);
   const [newItemText, setNewItemText] = useState("");
   const [newDeliverable, setNewDeliverable] = useState("");
-  const [includeUnclearInExport, setIncludeUnclearInExport] = useState(false);
+  const [includeUnclearInExport, setIncludeUnclearInExport] = useState(savedDraft?.includeUnclearInExport || false);
+
+  const [voiceLanguage, setVoiceLanguage] = useState("en");
+  const [listening, setListening] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [speechError, setSpeechError] = useState("");
+  const recognitionRef = useRef<RecognitionLike | null>(null);
+  const retryAction = useRef<() => void>(() => {});
+  const [shareRoute, setShareRoute] = useState<ShareRoute | null>(null);
+  const [shareLoading, setShareLoading] = useState(!!readShareHash());
+  const [shareError, setShareError] = useState("");
+  const [shareWorking, setShareWorking] = useState(false);
+  const [reviewLink, setReviewLink] = useState("");
+  const [clientApproval, setClientApproval] = useState<boolean | null>(null);
+  const [clientComment, setClientComment] = useState("");
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [healthOpen, setHealthOpen] = useState(false);
@@ -97,6 +163,7 @@ export default function App() {
   } | null>(null);
   const [assistantHistory, setAssistantHistory] = useState<{ role: "user" | "assistant"; content: string }[]>([]);
   const [assistantLoading, setAssistantLoading] = useState(false);
+  const assistantInputRef = useRef<HTMLInputElement>(null);
   const [assistantError, setAssistantError] = useState("");
 
   const top = useRef<HTMLDivElement>(null);
@@ -123,6 +190,61 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    async function loadSharedRoute() {
+      const match = readShareHash();
+      if (!match) {
+        setShareRoute(null);
+        setShareLoading(false);
+        setShareError("");
+        return;
+      }
+      setShareLoading(true);
+      setShareError("");
+      try {
+        const value = await decodeShare(match.token);
+        if (!active) return;
+        if (match.kind === "review" && isReviewShare(value)) setShareRoute({ kind: "review", payload: value });
+        else if (match.kind === "response" && isReviewResponse(value)) setShareRoute({ kind: "response", payload: value });
+        else throw new Error("This review link is incomplete or invalid.");
+      } catch (e) {
+        if (active) setShareError((e as Error).message || "This review link is incomplete or invalid.");
+      } finally {
+        if (active) setShareLoading(false);
+      }
+    }
+    loadSharedRoute();
+    window.addEventListener("hashchange", loadSharedRoute);
+    return () => { active = false; window.removeEventListener("hashchange", loadSharedRoute); };
+  }, []);
+
+  useEffect(() => {
+    try {
+      if (!data && !text && !source) {
+        sessionStorage.removeItem(DRAFT_KEY);
+        return;
+      }
+      sessionStorage.setItem(DRAFT_KEY, JSON.stringify({
+        step, tab, text, level, lang, data, source, edits, statusOverrides, done, answers,
+        selectedQuestions, clientName, tone, msg, includeUnclearInExport,
+      } satisfies SavedDraft));
+    } catch { /* Storage can be disabled or full; the current in-memory draft remains usable. */ }
+  }, [step, tab, text, level, lang, data, source, edits, statusOverrides, done, answers, selectedQuestions, clientName, tone, msg, includeUnclearInExport]);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.stop();
+      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (savedDraft?.data) showToast(t(savedDraft.lang || "en", "Draft restored after refresh"));
+  // The saved snapshot is intentionally read once on initial mount.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
     document.documentElement.lang = lang;
     document.title = `BriefReady — ${t(lang, "Turn a messy request into a clear brief")}`;
   }, [lang]);
@@ -140,6 +262,7 @@ export default function App() {
   }
 
   async function analyse(input = text, options: { plain_level?: string; language?: string } = {}) {
+    retryAction.current = () => { void analyse(input, options); };
     setLoading(true);
     setError("");
     setActive("");
@@ -154,7 +277,7 @@ export default function App() {
       });
       if (!r.ok) {
         const body = await r.json().catch(() => ({}));
-        throw new Error(apiFailure(lang, r.status));
+        throw new Error(apiFailure(lang, r.status, body.error));
       }
       const res: Analysis = await r.json();
       setSource(input);
@@ -169,7 +292,7 @@ export default function App() {
       go("review");
     } catch (e) {
       const message = (e as Error).message || "";
-      setError(message === "Failed to fetch" ? t(lang, "AI service is temporarily unavailable. Please try again.") : message || t(lang, "Could not reach the analysis service."));
+      setError(message === "Failed to fetch" ? connectionFailure(lang) : message || t(lang, "Could not reach the analysis service."));
     } finally {
       setLoading(false);
     }
@@ -180,7 +303,129 @@ export default function App() {
     top.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
+  function stopVoiceInput() {
+    recognitionRef.current?.stop();
+    recognitionRef.current = null;
+    setListening(false);
+  }
+
+  function startVoiceInput() {
+    setSpeechError("");
+    const browser = window as BrowserWindow;
+    const SpeechRecognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setSpeechError(t(lang, "Voice input is not supported in this browser."));
+      return;
+    }
+    if (listening) return;
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.lang = SPEECH_LOCALES[voiceLanguage] || "en-IN";
+      recognition.continuous = true;
+      recognition.interimResults = false;
+      recognition.onresult = event => {
+        const transcript = Array.from({ length: event.results.length - event.resultIndex }, (_, index) =>
+          event.results[event.resultIndex + index]?.[0]?.transcript || ""
+        ).join(" ").trim();
+        if (transcript) setText(previous => `${previous.trimEnd()}${previous.trim() ? " " : ""}${transcript}`.slice(0, MAX_CHARS));
+      };
+      recognition.onerror = event => {
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          setSpeechError(t(lang, "Microphone access was denied. Allow microphone access and retry."));
+        } else if (event.error !== "no-speech" && event.error !== "aborted") {
+          setSpeechError(t(lang, "Voice input could not be completed. Please try again."));
+        }
+        setListening(false);
+      };
+      recognition.onend = () => { setListening(false); recognitionRef.current = null; };
+      recognitionRef.current = recognition;
+      recognition.start();
+      setListening(true);
+    } catch {
+      recognitionRef.current = null;
+      setListening(false);
+      setSpeechError(t(lang, "Voice input could not be completed. Please try again."));
+    }
+  }
+
+  function stopReading() {
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    setSpeaking(false);
+  }
+
+  function readAloud(value: string) {
+    if (!("speechSynthesis" in window) || !value.trim()) {
+      setSpeechError(t(lang, "Read-aloud is not supported in this browser."));
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(value);
+    utterance.lang = SPEECH_LOCALES[lang] || "en-IN";
+    utterance.onend = () => setSpeaking(false);
+    utterance.onerror = () => setSpeaking(false);
+    setSpeechError("");
+    setSpeaking(true);
+    window.speechSynthesis.speak(utterance);
+  }
+
+  async function createReviewLink() {
+    if (!data) return;
+    setShareWorking(true);
+    setShareError("");
+    setReviewLink("");
+    try {
+      const sharedAnalysis: Analysis = {
+        ...data,
+        sections: Object.fromEntries(Object.entries(data.sections).map(([key, items]) => [key, items.map(item => ({
+          ...item,
+          text: edits[item.id] ?? item.text,
+          status: statusOverrides[item.id] ?? item.status,
+        }))])),
+      };
+      const payload: ReviewShare = { v: 1, source, language: lang, level, analysis: sharedAnalysis };
+      const token = await encodeShare(payload);
+      const link = shareUrl("review", token);
+      if (link.length > 45000) throw new Error(t(lang, "This review link is too long. Shorten the request and try again."));
+      setReviewLink(link);
+      try {
+        await navigator.clipboard.writeText(link);
+        showToast(t(lang, "Client review link copied"));
+      } catch {
+        setShareError(t(lang, "Copy was blocked by the browser. Select the link below and copy it manually."));
+      }
+    } catch (e) {
+      setShareError((e as Error).message || t(lang, "Could not create the client review link. Please try again."));
+    } finally {
+      setShareWorking(false);
+    }
+  }
+
+  function importClientResponse(response: ReviewResponse) {
+    if (!isReviewResponse(response)) return;
+    setSource(response.review.source);
+    setText(response.review.source);
+    setLang(response.review.language);
+    setLevel(response.review.level || "standard");
+    setData(response.review.analysis);
+    setEdits({});
+    setStatusOverrides({});
+    setDone({});
+    setAnswers(response.answers);
+    setClientApproval(response.approved);
+    setClientComment(response.comment);
+    initQuestionSelection(response.review.analysis);
+    setMsg(response.review.analysis.client_message);
+    setTab("brief");
+    setStep("send");
+    setShareRoute(null);
+    setShareLoading(false);
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+    showToast(t(response.review.language, "Client response imported. Review answers before updating the brief."));
+  }
+
   function clearAll() {
+    stopVoiceInput();
+    stopReading();
     setText("");
     setData(null);
     setSource("");
@@ -198,6 +443,11 @@ export default function App() {
     setAssistantAnswer(null);
     setAssistantHistory([]);
     setAssistantError("");
+    setShareError("");
+    setReviewLink("");
+    setClientApproval(null);
+    setClientComment("");
+    try { sessionStorage.removeItem(DRAFT_KEY); } catch { /* Clearing the visible draft still succeeds. */ }
   }
 
   function clearConversation() {
@@ -210,6 +460,7 @@ export default function App() {
   async function askAssistant(question = assistantQuestion) {
     const q = question.trim();
     if (!q) return;
+    retryAction.current = () => { void askAssistant(q); };
     setAssistantQuestion(q);
     setAssistantLoading(true);
     setAssistantError("");
@@ -220,14 +471,14 @@ export default function App() {
         body: JSON.stringify({ question: q, context: source, language: lang, history: assistantHistory }),
       });
       const body = await r.json();
-      if (!r.ok) throw new Error(apiFailure(lang, r.status));
+      if (!r.ok) throw new Error(apiFailure(lang, r.status, body.error));
       setAssistantAnswer({ ...body, question: q });
       setAssistantHistory(h =>
         [...h, { role: "user" as const, content: q }, { role: "assistant" as const, content: body.explanation }].slice(-8)
       );
     } catch (e) {
       const message = (e as Error).message || "";
-      setAssistantError(message === "Failed to fetch" ? t(lang, "AI service is temporarily unavailable. Please try again.") : message || t(lang, "The explanation service is unavailable."));
+      setAssistantError(message === "Failed to fetch" ? connectionFailure(lang) : message || t(lang, "The explanation service is unavailable."));
     } finally {
       setAssistantLoading(false);
     }
@@ -235,6 +486,7 @@ export default function App() {
 
   async function refreshSuggestions(extraText = "") {
     if (!data) return;
+    retryAction.current = () => { void refreshSuggestions(extraText); };
     setSuggestLoading(true);
     try {
       const editedBody = SECTION_KEYS.flatMap(([k]) => (data.sections[k] ?? []).map(i => edits[i.id] ?? i.text)).join("\n");
@@ -246,7 +498,7 @@ export default function App() {
       });
       if (!r.ok) {
         const body = await r.json().catch(() => ({}));
-        throw new Error(apiFailure(lang, r.status));
+        throw new Error(apiFailure(lang, r.status, body.error));
       }
       const body = await r.json();
       if (Array.isArray(body.suggestions)) {
@@ -255,7 +507,7 @@ export default function App() {
       }
     } catch (e) {
       const message = (e as Error).message || "";
-      setError(message === "Failed to fetch" ? t(lang, "AI service is temporarily unavailable. Please try again.") : message || t(lang, "Could not refresh suggestions."));
+      setError(message === "Failed to fetch" ? connectionFailure(lang) : message || t(lang, "Could not refresh suggestions."));
     } finally {
       setSuggestLoading(false);
     }
@@ -263,6 +515,7 @@ export default function App() {
 
   async function reconcileAnswers() {
     if (!data) return;
+    retryAction.current = () => { void reconcileAnswers(); };
     setReconcileLoading(true);
     setError("");
     setReconcileNotice("");
@@ -280,7 +533,7 @@ export default function App() {
         }),
       });
       const body = await r.json();
-      if (!r.ok) throw new Error(apiFailure(lang, r.status));
+      if (!r.ok) throw new Error(apiFailure(lang, r.status, body.error));
       const updated: Analysis = body.analysis;
       setData(updated);
       const addedText = Object.values(answers)
@@ -297,7 +550,7 @@ export default function App() {
       showToast(t(lang, "Brief updated from answers"));
     } catch (e) {
       const message = (e as Error).message || "";
-      setError(message === "Failed to fetch" ? t(lang, "AI service is temporarily unavailable. Please try again.") : message || t(lang, "Could not update brief from answers."));
+      setError(message === "Failed to fetch" ? connectionFailure(lang) : message || t(lang, "Could not update brief from answers."));
     } finally {
       setReconcileLoading(false);
     }
@@ -305,6 +558,7 @@ export default function App() {
 
   async function redraftMessage() {
     if (!data) return;
+    retryAction.current = () => { void redraftMessage(); };
     const chosen = data.client_questions.filter(q => selectedQuestions[q.id] !== false).map(q => q.question);
     if (!chosen.length) {
       setMsg("");
@@ -319,12 +573,12 @@ export default function App() {
         body: JSON.stringify({ questions: chosen, clientName, tone, language: lang }),
       });
       const body = await r.json();
-      if (!r.ok) throw new Error(apiFailure(lang, r.status));
+      if (!r.ok) throw new Error(apiFailure(lang, r.status, body.error));
       setMsg(body.message);
       showToast(t(lang, "Drafted client message"));
     } catch (e) {
       const message = (e as Error).message || "";
-      setError(message === "Failed to fetch" ? t(lang, "AI service is temporarily unavailable. Please try again.") : message || t(lang, "Could not draft message."));
+      setError(message === "Failed to fetch" ? connectionFailure(lang) : message || t(lang, "Could not draft message."));
     } finally {
       setDraftLoading(false);
     }
@@ -424,6 +678,15 @@ export default function App() {
     };
   }, [data, statusOverrides]);
 
+  const confirmedBriefItems = useMemo(() => {
+    if (!data) return [];
+    return SECTION_KEYS.flatMap(([key]) =>
+      (data.sections[key] ?? [])
+        .filter(item => (statusOverrides[item.id] ?? item.status) === "confirmed")
+        .map(item => ({ id: item.id, text: edits[item.id] ?? item.text }))
+    );
+  }, [data, statusOverrides, edits]);
+
   const original = useMemo(() => {
     const at = active ? source.toLowerCase().indexOf(active.toLowerCase()) : -1;
     if (at < 0) return source;
@@ -453,6 +716,12 @@ export default function App() {
   const visibleSections = SECTION_KEYS.filter(([k]) => showEmptySections || (data?.sections[k]?.length ?? 0) > 0);
   const hiddenEmptySections = SECTION_KEYS.filter(([k]) => (data?.sections[k]?.length ?? 0) === 0);
 
+  if (shareLoading) return <main className="client-review-page"><p className="state">{t(lang, "Opening client review…")}</p></main>;
+  if (shareRoute) return <ClientReviewPage kind={shareRoute.kind} payload={shareRoute.payload} onImport={importClientResponse} />;
+  if (shareError && readShareHash()) {
+    return <main className="client-review-page"><section className="card pad"><h1>{t(lang, "Review link unavailable")}</h1><p className="err-inline" role="alert">{shareError}</p><a className="ghost" href="/">{t(lang, "Open BriefReady")}</a></section></main>;
+  }
+
   return (
     <>
       <a className="skip" href="#main">
@@ -475,13 +744,12 @@ export default function App() {
             </span>
             <span className="brand-text">
               <strong>BriefReady</strong>
-            <small>{t(lang, "Quote-Locked Briefs")}</small>
             </span>
           </a>
 
           <nav className="steps" aria-label={t(lang, "Progress")}>
             {STEPS.map(([s, l], n) => {
-              const isDone = !!data && ((s === "paste") || (s === "review" && step === "send"));
+              const isDone = !!data && STEPS.findIndex(([key]) => key === s) < STEPS.findIndex(([key]) => key === step);
               return (
                 <button
                   key={s}
@@ -584,11 +852,44 @@ export default function App() {
         </div>
       </header>
 
-      <p className="privacy" role="note">
-        {health?.aiEnabled ? t(lang, "Your requests are not saved.") : t(lang, "AI service unavailable.")}
-      </p>
-
-      <aside className="agent-sidebar" aria-labelledby="assistant-title">
+      {step !== "send" && <aside className="agent-sidebar" aria-labelledby="assistant-title">
+        <div className="ask-mascot-stage">
+          <span className="ask-mascot-shadow" aria-hidden="true" />
+          <button
+            type="button"
+            className={`ask-mascot${assistantLoading ? " is-thinking" : assistantAnswer ? " is-happy" : ""}`}
+            aria-label={t(lang, "Ask me")}
+            title={t(lang, "Ask me")}
+            onClick={() => assistantInputRef.current?.focus()}
+          >
+            <svg viewBox="0 0 144 120" aria-hidden="true" focusable="false">
+              <defs>
+                <linearGradient id="askMascotShell" x1="0" y1="0" x2="1" y2="1">
+                  <stop offset="0" stopColor="#fafdff" />
+                  <stop offset="1" stopColor="#cfe7ff" />
+                </linearGradient>
+                <linearGradient id="askMascotFace" x1="0" y1="0" x2="0.9" y2="1">
+                  <stop offset="0" stopColor="#ffffff" />
+                  <stop offset="1" stopColor="#eaf5ff" />
+                </linearGradient>
+              </defs>
+              <path className="mascot-antenna" d="M72 20V10" />
+              <circle className="mascot-antenna-tip" cx="72" cy="8" r="6" />
+              <rect className="mascot-ear" x="12" y="49" width="17" height="28" rx="8" />
+              <rect className="mascot-ear" x="115" y="49" width="17" height="28" rx="8" />
+              <rect className="mascot-shell" x="25" y="22" width="94" height="76" rx="26" fill="url(#askMascotShell)" />
+              <rect className="mascot-face" x="34" y="31" width="76" height="58" rx="20" fill="url(#askMascotFace)" />
+              <ellipse className="mascot-eye" cx="56" cy="56" rx="6.5" ry="8" />
+              <ellipse className="mascot-eye" cx="88" cy="56" rx="6.5" ry="8" />
+              <circle className="mascot-eye-shine" cx="58" cy="53" r="2" />
+              <circle className="mascot-eye-shine" cx="90" cy="53" r="2" />
+              <path className="mascot-smile" d="M61 70c3.2 5 7 7.5 11 7.5s7.8-2.5 11-7.5" />
+              <circle className="mascot-cheek" cx="43" cy="67" r="3.5" />
+              <circle className="mascot-cheek" cx="101" cy="67" r="3.5" />
+              <path className="mascot-badge" d="M63 98h18l-3 8H66z" />
+            </svg>
+          </button>
+        </div>
         <section className="card pad assistant">
           <div className="ch">
             <div>
@@ -613,6 +914,7 @@ export default function App() {
             <label className="sr" htmlFor="assistant-question">{t(lang, "Word or question to explain")}</label>
             <input
               id="assistant-question"
+              ref={assistantInputRef}
               value={assistantQuestion}
               onChange={e => setAssistantQuestion(e.target.value)}
               placeholder={t(lang, "Ask a question…")}
@@ -639,6 +941,7 @@ export default function App() {
 
           {assistantAnswer && (
             <div className="assistant-answer" aria-live="polite">
+              <button type="button" className="link" onClick={speaking ? stopReading : () => readAloud(assistantAnswer.explanation)}>{speaking ? t(lang, "Stop reading") : `🔊 ${t(lang, "Read this section aloud")}`}</button>
               <div className="visual-flow" role="img" aria-label={assistantAnswer.visual.alt}>
                 {assistantAnswer.visual.labels.map((label, n) => (
                   <div className="visual-step" key={`${label}-${n}`}>
@@ -651,10 +954,11 @@ export default function App() {
             </div>
           )}
         </section>
-      </aside>
+      </aside>}
 
-      <main id="main" ref={top}>
+      <main id="main" ref={top} className={step === "send" ? "send-page" : undefined}>
         <div className="live" aria-live="polite">
+          {speechError && <p className="err-inline" role="alert">{speechError}</p>}
           {loading && (
             <p className="state">
               <span className="spin" aria-hidden="true" /> {t(lang, "Reading the request, checking every quote, and mapping open decisions…")}
@@ -668,29 +972,78 @@ export default function App() {
             <span>
               <strong>{t(lang, "Something went wrong.")}</strong> {error}
             </span>
-            <button className="ghost" onClick={() => analyse()}>
+            <button className="ghost" onClick={() => retryAction.current()}>
               {t(lang, "Retry")}
             </button>
           </div>
         )}
 
         {step === "paste" && (
-          <section className="hero" aria-labelledby="h-in">
-            <span className="eyebrow">{t(lang, "Client Request → Structured Scope")}</span>
-            <h1 id="h-in">
-              {t(lang, "Turn a messy request into a clear brief")}
-            </h1>
-            <p className="sub">
-              {t(lang, "Paste what your client sent. BriefReady separates confirmed facts from vague wording, locks every claim to an exact source quote, and prepares polite client questions.")}
-            </p>
+          <section className="hero hero-landing" aria-labelledby="h-in">
+            <div className="landing-intro">
+              <div className="landing-copy">
+                <h1 id="h-in">
+                  <span>{t(lang, "Turn a messy request into a clear brief")}</span>
+                </h1>
+                <p className="landing-typed-line"><span>{t(lang, "Clear scopes. Confident starts.")}</span></p>
+                <p className="landing-description">
+                  {t(lang, "Turn emails, chats, and meeting notes into a clear, editable brief. Review confirmed details, unclear wording, missing decisions, and questions to ask your client.")}
+                </p>
+                <button
+                  type="button"
+                  className="primary landing-cta"
+                  onClick={() => document.getElementById("composer")?.scrollIntoView({ behavior: "smooth", block: "center" })}
+                >
+                  {t(lang, "Start with a request")} <span aria-hidden="true">↓</span>
+                </button>
+                <p className="landing-caption">{t(lang, "Project request")}</p>
+              </div>
 
-            <div className="card pad composer">
+              <div className="landing-visual" aria-label="BriefReady turns a request into an organized brief">
+                <div className="landing-visual-glow" />
+                <div className="landing-orbit landing-orbit-one" />
+                <div className="landing-orbit landing-orbit-two" />
+                <div className="landing-flow-card">
+                  <div className="landing-flow-head"><span className="landing-dot" /> {t(lang, "Project request")}</div>
+                  <div className="landing-quote-lines"><i /><i /><i /><i /></div>
+                  <div className="landing-flow-arrow"><span /></div>
+                  <div className="landing-brief-label">{t(lang, "Your compiled brief")}</div>
+                  <div className="landing-flow-pills">
+                    <span>{t(lang, "Goal")}</span><span>{t(lang, "Requirements")}</span><span>{t(lang, "Missing decisions")}</span>
+                  </div>
+                  <div className="landing-flow-footer"><span>01</span><i /><span>02</span><i /><span>03</span></div>
+                </div>
+                <span className="landing-float landing-float-a">{t(lang, "Confirmed")}</span>
+                <span className="landing-float landing-float-b">{t(lang, "Unclear")}</span>
+              </div>
+            </div>
+            <div className="landing-workflow" aria-label="Three steps: paste, review, send">
+              <span><b>01</b> {t(lang, "Project request")}</span><i />
+              <span><b>02</b> {t(lang, "Brief")}</span><i />
+              <span><b>03</b> {t(lang, "Questions for the client")}</span>
+            </div>
+            <div id="composer" className="card pad composer">
               <div className="composer-head">
                 <label htmlFor="req" className="lab">
                   {t(lang, "Project request")}
                 </label>
+                <div className="voice-tools">
+                  <label className="sr" htmlFor="voice-language">{t(lang, "Voice language")}</label>
+                  <select id="voice-language" value={voiceLanguage} onChange={event => setVoiceLanguage(event.target.value)}>
+                    <option value="en">English</option><option value="hi">हिन्दी</option><option value="ta">தமிழ்</option><option value="te">తెలుగు</option><option value="ml">മലയാളം</option><option value="kn">ಕನ್ನಡ</option><option value="bn">বাংলা</option>
+                  </select>
+                  <button
+                    type="button"
+                    className="primary voice-btn"
+                    onClick={listening ? stopVoiceInput : startVoiceInput}
+                    disabled={loading}
+                    aria-label={listening ? t(lang, "Stop voice input") : t(lang, "Speak")}
+                    title={listening ? t(lang, "Stop voice input") : t(lang, "Speak")}
+                  >
+                    {listening ? `■ ${t(lang, "Stop voice input")}` : <><span aria-hidden="true">🎙</span><span>{t(lang, "Speak")}</span></>}
+                  </button>
+                </div>
               </div>
-
               <textarea
                 id="req"
                 rows={7}
@@ -699,7 +1052,6 @@ export default function App() {
                 onChange={e => setText(e.target.value)}
                 placeholder={t(lang, "Paste a client email, WhatsApp thread, or meeting note here (at least 10 characters)…")}
               />
-
               <div className="actions">
                 <span className="count">
                   {text.length.toLocaleString(lang)} / {MAX_CHARS.toLocaleString(lang)} {t(lang, "characters")}
@@ -716,23 +1068,6 @@ export default function App() {
               </div>
             </div>
 
-            <ul className="how">
-              <li>
-                <span className="how-num">01</span>
-                  <b>{t(lang, "Paste raw context")}</b>
-                  <span>{t(lang, "Drop in any chat message, email, or rough voice transcript.")}</span>
-              </li>
-              <li>
-                <span className="how-num">02</span>
-                  <b>{t(lang, "Verify with Quote-Lock")}</b>
-                  <span>{t(lang, "Click any requirement to highlight the exact client quote side-by-side.")}</span>
-              </li>
-              <li>
-                <span className="how-num">03</span>
-                  <b>{t(lang, "Resolve & export")}</b>
-                  <span>{t(lang, "Send client questions, reconcile their answers back into the brief, and export.")}</span>
-              </li>
-            </ul>
           </section>
         )}
 
@@ -758,7 +1093,9 @@ export default function App() {
                 </div>
               )}
               <div className="stat-action">
-                <p className="draft">{t(lang, "Quote-Lock verified")} · {data.meta.quote_lock_rejected} {t(lang, "unsupported claims downgraded")}</p>
+                <button className="primary voice-btn listen-btn" type="button" onClick={speaking ? stopReading : () => readAloud(fullBrief(false))}>
+                  {speaking ? t(lang, "Stop reading") : `🔊 ${t(lang, "Read brief aloud")}`}
+                </button>
                 <button className="primary" onClick={() => go("send")}>
                   {t(lang, "Client Q&A & Export →")}
                 </button>
@@ -844,7 +1181,7 @@ export default function App() {
                             <div className="sec-actions">
                               <button
                                 type="button"
-                                className="link"
+                                className="link section-action"
                                 onClick={() => {
                                   setAddingSection(addingSection === k ? null : k);
                                   setNewItemText("");
@@ -852,9 +1189,10 @@ export default function App() {
                               >
                                 + {t(lang, "Add")}
                               </button>
-                              <button type="button" className="link" onClick={() => copy(label, sectionText(k, label))}>
+                              <button type="button" className="link section-action" onClick={() => copy(label, sectionText(k, label))}>
                                 {t(lang, "Copy")}
                               </button>
+                              <button type="button" className="link section-action" title={t(lang, "Read this section aloud")} aria-label={t(lang, "Read this section aloud")} onClick={() => readAloud(items.map(item => `${statusOf(item)}. ${val(item)}. ${item.quote ? `${item.quote}.` : ""}`).join(" "))}>🔊</button>
                             </div>
                           </div>
 
@@ -948,6 +1286,7 @@ export default function App() {
                           <button type="button" className="ghost" onClick={() => askAssistant(g.term)}>
                             {t(lang, "Explain")}
                           </button>
+                          <button type="button" className="link" title={t(lang, "Read this section aloud")} aria-label={t(lang, "Read this section aloud")} onClick={() => readAloud(`${g.term}. ${g.expansion}. ${g.explanation}`)}>🔊</button>
                         </div>
                       ))}
                     </section>
@@ -1153,14 +1492,22 @@ export default function App() {
                 ✓ {reconcileNotice}
               </p>
             )}
+            {clientApproval !== null && <p className={clientApproval ? "success-note" : "mode-note"} role="status">{clientApproval ? t(lang, "Client approved the brief") : t(lang, "Approval not given")}{clientComment ? ` · ${clientComment}` : ""}</p>}
 
-            <div className="grid2">
+            <div className="grid2 send-grid">
               <section className="card pad" aria-labelledby="qh">
                 <div className="ch">
-                  <h2 id="qh">
-                    {t(lang, "Questions for the client")} <span className="sug">{data.client_questions.length} {t(lang, "open")}</span>
-                  </h2>
+                  <div>
+                    <h2 id="qh">{t(lang, "Questions for the client")} <span className="sug">{data.client_questions.length} {t(lang, "open")}</span></h2>
+                    <p className="muted small-note">{t(lang, "Anyone with the link can read this brief. Only share it with the intended client.")}</p>
+                  </div>
+                  <button type="button" className="primary" onClick={createReviewLink} disabled={shareWorking}>
+                    {shareWorking ? t(lang, "Preparing response…") : t(lang, "Create client review link")}
+                  </button>
                 </div>
+
+                {shareError && <p className="err-inline" role="alert">{shareError}</p>}
+                {reviewLink && <label className="client-response-link"><strong>{t(lang, "Client review link copied")}</strong><textarea readOnly rows={3} value={reviewLink} onFocus={event => event.currentTarget.select()} /></label>}
 
                 {data.client_questions.length === 0 ? (
                   <p className="muted">
@@ -1214,6 +1561,7 @@ export default function App() {
                     </div>
                   </>
                 )}
+
               </section>
 
               <div className="stack">
@@ -1255,37 +1603,60 @@ export default function App() {
                   </button>
                 </section>
 
-                <section className="card pad">
-                  <div className="ch">
-                    <h2>{t(lang, "Your compiled brief")}</h2>
-                    <label className="toggle-inline">
-                      <input
-                        type="checkbox"
-                        checked={includeUnclearInExport}
-                        onChange={e => setIncludeUnclearInExport(e.target.checked)}
-                      />
-                      <span>{t(lang, "Include unclear")}</span>
-                    </label>
-                  </div>
-                  <pre className="brief-preview">{fullBrief(false)}</pre>
-                  <div className="export-actions">
-                    <button className="primary" onClick={() => copy("plain brief", fullBrief(false))}>
-                      {t(lang, "Copy text")}
-                    </button>
-                    <button className="ghost" onClick={() => copy("Markdown brief", fullBrief(true))}>
-                      {t(lang, "Copy Markdown")}
-                    </button>
-                    <button className="ghost" onClick={downloadBrief}>
-                      {t(lang, "Download .md")}
-                    </button>
-                  </div>
+                <section className="card pad confirmed-items-card" aria-labelledby="confirmed-items-title">
+                  <h2 id="confirmed-items-title">{t(lang, "Confirmed brief items")} <span className="count-pill">{confirmedBriefItems.length}</span></h2>
+                  {confirmedBriefItems.length ? (
+                    <ul>{confirmedBriefItems.map(item => <li key={item.id}>{item.text}</li>)}</ul>
+                  ) : <p className="muted">{t(lang, "No confirmed brief items yet.")}</p>}
                 </section>
+
               </div>
             </div>
 
             <div className="nav">
               <button className="ghost" onClick={() => go("review")}>
                 {t(lang, "← Back to review")}
+              </button>
+              <button className="primary" onClick={() => go("compiled")}>
+                {t(lang, "View compiled brief →")}
+              </button>
+            </div>
+          </>
+        )}
+
+        {step === "compiled" && data && (
+          <>
+            <div className="send-head compiled-head">
+              <div>
+                <h1 className="h1s">{t(lang, "Your compiled brief")}</h1>
+                <p className="muted">{t(lang, "Review the final brief, then copy or download it to share.")}</p>
+              </div>
+              <label className="toggle-inline">
+                <input
+                  type="checkbox"
+                  checked={includeUnclearInExport}
+                  onChange={e => setIncludeUnclearInExport(e.target.checked)}
+                />
+                <span>{t(lang, "Include unclear")}</span>
+              </label>
+            </div>
+            <section className="card pad compiled-page-card" aria-label={t(lang, "Your compiled brief")}>
+              <pre className="brief-preview compiled-preview">{fullBrief(false)}</pre>
+              <div className="export-actions">
+                <button className="primary" onClick={() => copy("plain brief", fullBrief(false))}>
+                  {t(lang, "Copy text")}
+                </button>
+                <button className="ghost" onClick={() => copy("Markdown brief", fullBrief(true))}>
+                  {t(lang, "Copy Markdown")}
+                </button>
+                <button className="ghost" onClick={downloadBrief}>
+                  {t(lang, "Download .md")}
+                </button>
+              </div>
+            </section>
+            <div className="nav">
+              <button className="ghost" onClick={() => go("send")}>
+                {t(lang, "← Back to Send")}
               </button>
               <button className="ghost" onClick={clearAll}>
                 {t(lang, "Start a new request")}
@@ -1295,12 +1666,7 @@ export default function App() {
         )}
       </main>
 
-      <footer className="foot">
-        {data
-          ? `${t(lang, "Analysis complete")} · Quote-Lock: ${data.meta.quote_lock_rejected} ${t(lang, "unsupported confirmations downgraded")}`
-          : t(lang, "Quote-Lock checks that every Confirmed item maps to an exact source quote")}{" "}
-        · BriefReady
-      </footer>
+
     </>
   );
 }
